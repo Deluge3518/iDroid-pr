@@ -49,8 +49,14 @@ Besides the device and build requirements ([README.md](../README.md),
 [docs/building.md](../docs/building.md)):
 
 - a device whose Vulkan driver metal2vulkan's runtime accepts (it checks a floor of
-  features as it starts). Tested on one phone: Adreno 840 (Qualcomm's driver, Vulkan
-  1.4.295), Android 16;
+  features as it starts; `files/gpu-probe.log` names what a refused device lacks). Tested
+  on Adreno 840 (Qualcomm's driver, Vulkan 1.4.295), Android 16, and on Mali-G715 (Google
+  Tensor G4, Pixel 9 Pro XL), Android 16. The Mali lacks five features the floor once
+  required (`robustImageAccess2`, `shaderClipDistance`,
+  `shaderTessellationAndGeometryPointSize`, `multiViewport`,
+  `vertexPipelineStoresAndAtomics`); `metal2vulkan.patch` takes them where the device
+  reports them, and the translator checks reads in the shader, draws through viewport 0
+  alone, or refuses the one function that needs a missing one;
 - [rustup](https://rustup.rs). The reims-vgpu working copy names its toolchain (a dated
   nightly, installed on first use); that toolchain needs the Android target:
   `rustup target add aarch64-linux-android` run inside `work/src/reims-vgpu`.
