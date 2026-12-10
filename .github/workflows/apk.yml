@@ -26,24 +26,14 @@ permissions:
 
 jobs:
   build:
-    # iDroid test builds: GitHub's standard macOS image, where the xcode-27 runner does not start.
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 120
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # all of the history and its tags: the app's version (scripts/build-apk.sh)
-
-      - name: Xcode and NDK on this image
-        run: |
-          ls -d /Applications/Xcode*.app || true
-          ls "$ANDROID_HOME/ndk" "$ANDROID_HOME/platforms" || true
-          X=$(ls -d /Applications/Xcode_27.2*.app /Applications/Xcode_27*.app 2>/dev/null | head -1)
-          test -n "$X" || { echo "::error::no Xcode 27 on this image"; exit 1; }
-          echo "DEVELOPER_DIR=$X/Contents/Developer" >> "$GITHUB_ENV"
-          if ! test -d "$ANDROID_HOME/ndk/29.0.14206865"; then
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "platforms;android-36" > /dev/null
-          fi
 
       - name: Toolchains
         run: |
