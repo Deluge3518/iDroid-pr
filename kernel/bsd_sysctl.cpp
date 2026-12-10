@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <cstring>
+#include <string_view>
 #include <ctime>
 
 #include "darwin.h"
@@ -16,6 +17,8 @@
 #include "proc.h"
 #include "trap.h"
 #include "vm.h"
+
+namespace idroid { extern char g_exe_path[1024]; }
 
 namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
@@ -49,6 +52,11 @@ int64_t memsize() {
 }
 
 Value str(const char* s) { return {T::kStr, s}; }
+
+// bluetoothd boots a Bluetooth chip, which there is none of: it fails, and it restarts itself
+// every ten seconds. Under a hypervisor with the virtual transport (bt-transport-override=10)
+// it skips the chip's boot. (Test: bluetoothd alone is told so.)
+bool bluetoothd() { return std::string_view(g_exe_path).ends_with("/bluetoothd"); }
 Value i32(int64_t v) { return {T::kI32, nullptr, v}; }
 Value i64(int64_t v) { return {T::kI64, nullptr, v}; }
 
@@ -77,7 +85,7 @@ const Entry kEntries[] = {
     {"kern.osproductversioncompat", {0}, [] { return str(identity::get().os_version); }},
     {"kern.osreleasetype", {0}, [] { return str("User"); }},
     {"kern.secure_kernel", {0}, [] { return i32(1); }},
-    {"kern.hv_vmm_present", {0}, [] { return i32(0); }},
+    {"kern.hv_vmm_present", {0}, [] { return i32(bluetoothd() ? 1 : 0); }},
     {"kern.willshutdown", {0}, [] { return i32(0); }},
     {"kern.development", {0}, [] { return i32(0); }},
     {"kern.num_tasks", {0}, [] { return i32(4096); }},
@@ -99,7 +107,7 @@ const Entry kEntries[] = {
     {"kern.exclaves_relaxed_requirements", {0}, [] { return i32(1); }},
     {"kern.initproc_spawned", {0}, [] { return i32(1); }},
     {"kern.minimalboot", {0}, [] { return i32(0); }},
-    {"kern.bootargs", {0}, [] { return str(""); }},
+    {"kern.bootargs", {0}, [] { return str(bluetoothd() ? "bt-transport-override=10" : ""); }},
     {"kern.osbuildconfig", {0}, [] { return str("user"); }},
     {"kern.dyld_flags", {0}, [] { return i64(0); }},
     {"hw.osenvironment", {0}, [] { return str(""); }},
