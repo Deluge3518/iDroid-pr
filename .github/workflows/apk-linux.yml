@@ -7,7 +7,7 @@ name: APK (Linux, prebuilt iOS parts)
 
 on:
   push:
-    branches: [gpu-mali-safari-v2]
+    branches: [gpu-mali-safari-v2, gpu-mali-v3]
   workflow_dispatch:
     inputs:
       parts:
