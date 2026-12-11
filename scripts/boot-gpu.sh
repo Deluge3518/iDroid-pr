@@ -60,7 +60,14 @@ adb shell "sh $M/kill-fast.sh; host() { grep -q gpu-host /proc/\$1/cmdline 2>/de
 # takes 4.5 ms. A fling past the Home Screen's last page blurs the screen several times a frame:
 # one frame in seven took over 16 ms, one in twenty with the render passes, the same picture;
 # disabling backdrop compute similarly avoids heavy compute dispatch bursts on mobile GPUs.
-GPU="--gpu $SOCKET --gpu-not cameracaptured --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --guest-env RB_DISABLE_GPU=1 --guest-env CA_DISABLE_COMPUTE_BLUR=1 --guest-env CA_DISABLE_BACKDROP_COMPUTE=1"
+# And the variable blur's first step (the glass of the Dock, folders and Control Center): it
+# copies the backdrop into the base of its mip chain with a kernel of the same kind, which on a
+# Mali-G715 made such frames about 29 ms on average (median 23); as a render pass they take
+# about 13 (median 12), and frames over 30 ms go from one in twenty to one in a hundred. The
+# chain's downsample stays a kernel: as render passes it draws into one mip of a texture while
+# reading another of the same, which metal2vulkan does not yet keep apart, and the Mali driver
+# loses the device.
+GPU="--gpu $SOCKET --gpu-not cameracaptured --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --guest-env RB_DISABLE_GPU=1 --guest-env CA_DISABLE_COMPUTE_BLUR=1 --guest-env CA_DISABLE_BACKDROP_COMPUTE=1 --guest-env CA_DISABLE_COMPUTE_COPY_BASE_MIP=1"
 if [ "${1:-}" = --sw ]; then GPU=; shift; fi
 # iOS draws as often as this device's screen refreshes at its fastest (REFRESH=60 for the
 # rate a phone of this model has): with the GPU, where a frame is cheap enough for it.
