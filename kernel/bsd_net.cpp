@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -57,29 +58,22 @@ bool is_inert_ctl(int fd) {
          (g_inert_ctl[fd >> 6].load(std::memory_order_relaxed) & (1ull << (fd & 63))) != 0;
 }
 
-// Local datagram sockets. Darwin's send into one whose receiver is full fails at once
-// with ENOBUFS (the datagram is dropped); Linux's blocks. launchd logs into the syslog
-// socket it holds for logd before logd runs: on Linux it would wait there for ever.
-std::atomic<uint64_t> g_local_dgram[kInertBits / 64];
-
-void set_local_dgram(int fd, bool v) {
-  if (fd < 0 || fd >= kInertBits) return;
-  uint64_t bit = 1ull << (fd & 63);
-  if (v) g_local_dgram[fd >> 6].fetch_or(bit, std::memory_order_relaxed);
-  else g_local_dgram[fd >> 6].fetch_and(~bit, std::memory_order_relaxed);
+// Local datagram sockets. Darwin puts a datagram straight into its receiver's buffer: where
+// that is full, the send fails at once with ENOBUFS, blocking socket or not (the datagram is
+// dropped); Linux's blocks. launchd logs into the syslog socket it holds for logd before
+// logd runs: on Linux it would wait there for ever. Asked of the socket itself, as a
+// descriptor can be duplicated, passed or replaced in ways a table here would miss.
+bool local_dgram(int fd) {
+  int v = 0;
+  socklen_t n = sizeof v;
+  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &v, &n) != 0 || v != AF_UNIX) return false;
+  n = sizeof v;
+  return getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &n) == 0 && v == SOCK_DGRAM;
 }
 
-bool is_local_dgram(int fd) {
-  return fd >= 0 && fd < kInertBits &&
-         (g_local_dgram[fd >> 6].load(std::memory_order_relaxed) & (1ull << (fd & 63))) != 0;
-}
-
-int send_flags(int fd) { return is_inert_ctl(fd) || is_local_dgram(fd) ? MSG_DONTWAIT : 0; }
-
-// A send's result: a full local datagram receiver is Darwin's ENOBUFS, blocking or not
-// (Darwin puts the datagram straight into the receiver's buffer and never waits for room).
-Sys sent(int fd, long r) {
-  if (r < 0 && errno == EAGAIN && is_local_dgram(fd)) return Sys::fail(d::err(ENOBUFS));
+// A send's result: a full local datagram receiver is ENOBUFS (local_dgram()).
+Sys sent(bool dgram, long r) {
+  if (r < 0 && errno == EAGAIN && dgram) return Sys::fail(d::err(ENOBUFS));
   return host(r);
 }
 
@@ -110,14 +104,23 @@ constexpr uint32_t kAddressMax = kDarwinUnixSize;
 struct Address {
   sockaddr_storage storage{};
   socklen_t len = sizeof storage;
+  int dir = -1;  // a local address's directory, where its host path is too long (read_local)
+
+  Address() = default;
+  Address(const Address&) = delete;
+  Address& operator=(const Address&) = delete;
+  ~Address() {
+    if (dir >= 0) close(dir);
+  }
 
   sockaddr* ptr() { return reinterpret_cast<sockaddr*>(&storage); }
 
-  int read(uint64_t addr, uint32_t size) {
+  // for_bind: the address a socket is bound to (a last symbolic link is not followed).
+  int read(uint64_t addr, uint32_t size, bool for_bind = false) {
     if (size < 2) return d::EINVAL_;
     if (!vm::range_in_guest(addr, size)) return d::EFAULT_;
     auto* src = gp<uint8_t>(addr);
-    if (src[1] == 1) return read_local(reinterpret_cast<const char*>(src + 2), size - 2);
+    if (src[1] == 1) return read_local(reinterpret_cast<const char*>(src + 2), size - 2, for_bind);
     int family = src[1] == 2 ? AF_INET : src[1] == 30 ? AF_INET6 : AF_UNSPEC;
     if (!family) return d::EAFNOSUPPORT_;
     len = family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
@@ -127,7 +130,12 @@ struct Address {
     return 0;
   }
 
-  int read_local(const char* guest, uint32_t room) {
+  // The guest path, resolved inside the root (symbolic links included; unlike other paths,
+  // never to one of the host's device nodes): connect and send follow a last link to the
+  // socket, bind does not, as Darwin's. Where the host path does not fit Linux's sun_path
+  // (108 bytes, of which the root takes its share), the address names the socket through
+  // its directory, held open while the address lives: /proc/self/fd/N/name.
+  int read_local(const char* guest, uint32_t room, bool for_bind) {
     auto& un = reinterpret_cast<sockaddr_un&>(storage);
     un.sun_family = AF_UNIX;
     room = std::min(room, kDarwinUnixPath);
@@ -139,12 +147,23 @@ struct Address {
     char name[kDarwinUnixPath + 1];
     memcpy(name, guest, n);
     name[n] = 0;
-    char host_path[path::kMax];
-    if (int e = path::resolve(name, false, host_path)) return e;
-    size_t hn = strlen(host_path);
-    if (hn >= sizeof un.sun_path) return d::ENAMETOOLONG_;
-    memcpy(un.sun_path, host_path, hn + 1);
-    len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + hn + 1);
+    char ignored[path::kMax], resolved[path::kMax];
+    if (int e = path::resolve(name, !for_bind, ignored, resolved)) return e;
+    std::string host(path::root(), path::root_len());
+    host += resolved;
+    if (host.size() < sizeof un.sun_path) {
+      memcpy(un.sun_path, host.c_str(), host.size() + 1);
+      len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + host.size() + 1);
+      return 0;
+    }
+    size_t slash = host.rfind('/');
+    std::string parent = host.substr(0, slash ? slash : 1);
+    dir = open(parent.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return d::err(errno);
+    int m = snprintf(un.sun_path, sizeof un.sun_path, "/proc/self/fd/%d/%s", dir,
+                     host.c_str() + slash + 1);
+    if (m < 0 || static_cast<size_t>(m) >= sizeof un.sun_path) return d::ENAMETOOLONG_;
+    len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + m + 1);
     return 0;
   }
 
@@ -162,7 +181,8 @@ struct Address {
     *size = len;
   }
 
-  // The guest's name for a host path under the root; outside it (or unnamed), no path.
+  // The guest's name for a host path under the root; outside it, unnamed, or named through
+  // its directory (read_local), no path.
   void write_local(void* dst, uint32_t* size) {
     const auto& un = reinterpret_cast<const sockaddr_un&>(storage);
     uint8_t out[kDarwinUnixSize] = {};
@@ -206,6 +226,7 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
   if (!vm::range_in_guest(addr, len)) return d::EFAULT_;
   const uint8_t* p = gp<uint8_t>(addr);
   std::vector<int> fds;
+  fds.reserve(kMaxPassedFds);
   for (uint32_t at = 0; at + kDarwinCmsgHeader <= len;) {
     uint32_t clen;
     int32_t level, type;
@@ -214,15 +235,16 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
     memcpy(&type, p + at + 8, 4);
     if (clen < kDarwinCmsgHeader || clen > len - at) return d::EINVAL_;
     if (level != kDarwinSolSocket || type != SCM_RIGHTS) return d::ENOTSUP_;
-    for (uint32_t i = kDarwinCmsgHeader; i + 4 <= clen; i += 4) {
+    uint32_t count = (clen - kDarwinCmsgHeader) / 4;
+    if (count > kMaxPassedFds - fds.size()) return d::EINVAL_;
+    for (uint32_t i = 0; i < count; ++i) {
       int fd;
-      memcpy(&fd, p + at + i, 4);
+      memcpy(&fd, p + at + kDarwinCmsgHeader + 4 * i, 4);
       fds.push_back(fd);
     }
     at += darwin_cmsg_align(clen);
   }
   if (fds.empty()) return 0;
-  if (fds.size() > kMaxPassedFds) return d::EINVAL_;
   out.assign(CMSG_SPACE(fds.size() * sizeof(int)), 0);
   auto* c = reinterpret_cast<cmsghdr*>(out.data());
   c->cmsg_len = CMSG_LEN(fds.size() * sizeof(int));
@@ -302,8 +324,9 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       msg.msg_control = control.empty() ? nullptr : control.data();
       msg.msg_controllen = control.size();
     }
-    int sflags = flags | MSG_NOSIGNAL | send_flags(fd);
-    return sent(fd, sendmsg(fd, &msg, sflags));
+    bool dgram = local_dgram(fd);
+    int sflags = flags | MSG_NOSIGNAL | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
+    return sent(dgram, sendmsg(fd, &msg, sflags));
   }
   uint32_t control_room = h.control ? h.control_len : 0;
   if (control_room) {
@@ -352,10 +375,7 @@ Sys open_socket(int domain, int type, int protocol) {
       return Sys::fail(d::err(EPROTOTYPE));
     if (protocol) return Sys::fail(d::EPROTONOSUPPORT_);
     int fd = socket(AF_UNIX, type, 0);
-    if (fd >= 0) {
-      set_inert_ctl(fd, false);
-      set_local_dgram(fd, type == SOCK_DGRAM);
-    }
+    if (fd >= 0) set_inert_ctl(fd, false);
     return host(fd);
   }
   // PF_SYSTEM: configd needs an event socket even when no events arrive.
@@ -617,17 +637,7 @@ Sys necp_action(const uint64_t* a) {
 }
 }  // namespace
 
-// write(2) on a local datagram socket, Darwin's way (sent()); false for any other fd.
-bool net_local_dgram_write(int fd, const void* buf, size_t len, Sys* out) {
-  if (!is_local_dgram(fd)) return false;
-  *out = sent(fd, send(fd, buf, len, MSG_DONTWAIT | MSG_NOSIGNAL));
-  return true;
-}
-
-void net_fd_closed(int fd) {
-  set_inert_ctl(fd, false);
-  set_local_dgram(fd, false);
-}
+void net_fd_closed(int fd) { set_inert_ctl(fd, false); }
 
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
 // socket for AF_INET / SOCK_STREAM results, with the app's default network.
@@ -715,7 +725,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
           e = d::err(ENETUNREACH);
       }
       if (!e && ep.src) {
-        e = src.read(ep.src, ep.src_len);
+        e = src.read(ep.src, ep.src_len, true);
         if (!e && bind(fd, src.ptr(), src.len) < 0) e = d::err(errno);
       }
       *out = e ? Sys::fail(e) : connect_socket(fd, dst);
@@ -727,7 +737,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     }
     case B_bind: case B_connect: case B_connect_nocancel: {
       Address addr;
-      int e = addr.read(a[1], a[2]);
+      int e = addr.read(a[1], a[2], n == B_bind);
       if (e == d::EAFNOSUPPORT_ && n != B_bind && gp<uint8_t>(a[1])[1] == 32)
         *out = Sys::ok();  // PF_SYSTEM control socket
       else if (e) *out = Sys::fail(e);
@@ -762,9 +772,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     case B_sendto: case B_sendto_nocancel: {
       Address addr;
       int e = a[4] ? addr.read(a[4], a[5]) : 0;
-      int sflags = MSG_NOSIGNAL | message_flags(a[3]) | send_flags(fd);
-      *out = e ? Sys::fail(e) : sent(fd, sendto(fd, gp<void>(a[1]), a[2], sflags,
-                                                a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0));
+      bool dgram = !e && local_dgram(fd);
+      int sflags = MSG_NOSIGNAL | message_flags(a[3]) | (is_inert_ctl(fd) || dgram ? MSG_DONTWAIT : 0);
+      *out = e ? Sys::fail(e) : sent(dgram, sendto(fd, gp<void>(a[1]), a[2], sflags,
+                                                   a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0));
       return true;
     }
     case B_sendmsg: case B_sendmsg_nocancel: case B_recvmsg: case B_recvmsg_nocancel:
