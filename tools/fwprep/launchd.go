@@ -87,7 +87,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.OTACrashCopier",
 	"com.apple.mobile.softwareupdated",
 	"com.apple.DumpBasebandCrash",
-	"com.apple.mobile.lockdown",
 	"com.apple.terminusd",
 
 	// Pure telemetry, analytics, and diagnostic uploaders.
@@ -277,6 +276,7 @@ var launchdReenabledLabels = []string{
 	"com.apple.dasd",
 	"com.apple.assistantd",
 	"com.apple.chronod",
+	"com.apple.mobile.lockdown",
 }
 
 // Poster (wallpaper) AppExtensions removed from launchd.plist's AppExtensions table. None:
