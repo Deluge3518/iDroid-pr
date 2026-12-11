@@ -253,7 +253,8 @@ final class Gpu {
                 "--guest-env", "RB_DISABLE_GPU=1",
                 "--guest-env", "CA_DISABLE_COMPUTE_BLUR=1",
                 "--guest-env", "CA_DISABLE_BACKDROP_COMPUTE=1",
-                "--guest-env", "CA_DISABLE_COMPUTE_COPY_BASE_MIP=1");
+                "--guest-env", "CA_DISABLE_COMPUTE_COPY_BASE_MIP=1",
+                "--guest-env", "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1");
         // iOS draws as often as this screen refreshes at its fastest.
         float fastest = 0;
         Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
