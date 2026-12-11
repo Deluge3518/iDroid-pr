@@ -76,13 +76,10 @@ bool is_local_dgram(int fd) {
 
 int send_flags(int fd) { return is_inert_ctl(fd) || is_local_dgram(fd) ? MSG_DONTWAIT : 0; }
 
-// A send's result: a full local datagram receiver is Darwin's ENOBUFS, unless the guest
-// asked for a non-blocking send.
-Sys sent(int fd, long r, int guest_flags) {
-  if (r < 0 && errno == EAGAIN && is_local_dgram(fd) && !(guest_flags & MSG_DONTWAIT)) {
-    int fl = fcntl(fd, F_GETFL);
-    if (fl >= 0 && !(fl & O_NONBLOCK)) return Sys::fail(d::err(ENOBUFS));
-  }
+// A send's result: a full local datagram receiver is Darwin's ENOBUFS, blocking or not
+// (Darwin puts the datagram straight into the receiver's buffer and never waits for room).
+Sys sent(int fd, long r) {
+  if (r < 0 && errno == EAGAIN && is_local_dgram(fd)) return Sys::fail(d::err(ENOBUFS));
   return host(r);
 }
 
@@ -306,7 +303,7 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       msg.msg_controllen = control.size();
     }
     int sflags = flags | MSG_NOSIGNAL | send_flags(fd);
-    return sent(fd, sendmsg(fd, &msg, sflags), flags);
+    return sent(fd, sendmsg(fd, &msg, sflags));
   }
   uint32_t control_room = h.control ? h.control_len : 0;
   if (control_room) {
@@ -623,7 +620,7 @@ Sys necp_action(const uint64_t* a) {
 // write(2) on a local datagram socket, Darwin's way (sent()); false for any other fd.
 bool net_local_dgram_write(int fd, const void* buf, size_t len, Sys* out) {
   if (!is_local_dgram(fd)) return false;
-  *out = sent(fd, send(fd, buf, len, MSG_DONTWAIT | MSG_NOSIGNAL), 0);
+  *out = sent(fd, send(fd, buf, len, MSG_DONTWAIT | MSG_NOSIGNAL));
   return true;
 }
 
@@ -767,8 +764,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       int e = a[4] ? addr.read(a[4], a[5]) : 0;
       int sflags = MSG_NOSIGNAL | message_flags(a[3]) | send_flags(fd);
       *out = e ? Sys::fail(e) : sent(fd, sendto(fd, gp<void>(a[1]), a[2], sflags,
-                                                a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0),
-                                     message_flags(a[3]));
+                                                a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0));
       return true;
     }
     case B_sendmsg: case B_sendmsg_nocancel: case B_recvmsg: case B_recvmsg_nocancel:
