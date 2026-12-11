@@ -48,6 +48,7 @@ Sys proc_info(Ctx& c, const uint64_t* a);
 Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 bool net_call(int n, const uint64_t* a, Sys* out);
 void net_fd_closed(int fd);
+bool net_local_dgram_write(int fd, const void* buf, size_t len, Sys* out);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
@@ -975,6 +976,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         t[m] = 0;
         logf("  write fd %d: %s", static_cast<int>(a[0]), t);
       }
+      Sys local;
+      if (net_local_dgram_write(static_cast<int>(a[0]), gp<void>(a[1]), a[2], &local)) return local;
       long r = write(static_cast<int>(a[0]), gp<void>(a[1]), a[2]);
       if (r < 0 && errno == EBADF && (a[0] == 1 || a[0] == 2)) {
         // stdout/stderr closed by the guest's setup: keep the text in the kernel log.

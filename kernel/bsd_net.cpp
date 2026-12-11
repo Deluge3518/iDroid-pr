@@ -57,6 +57,35 @@ bool is_inert_ctl(int fd) {
          (g_inert_ctl[fd >> 6].load(std::memory_order_relaxed) & (1ull << (fd & 63))) != 0;
 }
 
+// Local datagram sockets. Darwin's send into one whose receiver is full fails at once
+// with ENOBUFS (the datagram is dropped); Linux's blocks. launchd logs into the syslog
+// socket it holds for logd before logd runs: on Linux it would wait there for ever.
+std::atomic<uint64_t> g_local_dgram[kInertBits / 64];
+
+void set_local_dgram(int fd, bool v) {
+  if (fd < 0 || fd >= kInertBits) return;
+  uint64_t bit = 1ull << (fd & 63);
+  if (v) g_local_dgram[fd >> 6].fetch_or(bit, std::memory_order_relaxed);
+  else g_local_dgram[fd >> 6].fetch_and(~bit, std::memory_order_relaxed);
+}
+
+bool is_local_dgram(int fd) {
+  return fd >= 0 && fd < kInertBits &&
+         (g_local_dgram[fd >> 6].load(std::memory_order_relaxed) & (1ull << (fd & 63))) != 0;
+}
+
+int send_flags(int fd) { return is_inert_ctl(fd) || is_local_dgram(fd) ? MSG_DONTWAIT : 0; }
+
+// A send's result: a full local datagram receiver is Darwin's ENOBUFS, unless the guest
+// asked for a non-blocking send.
+Sys sent(int fd, long r, int guest_flags) {
+  if (r < 0 && errno == EAGAIN && is_local_dgram(fd) && !(guest_flags & MSG_DONTWAIT)) {
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0 && !(fl & O_NONBLOCK)) return Sys::fail(d::err(ENOBUFS));
+  }
+  return host(r);
+}
+
 bool fill_random(uint8_t* dst, size_t n) {
   uint8_t tmp[16];
   if (n > sizeof tmp) return false;
@@ -276,8 +305,8 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
       msg.msg_control = control.empty() ? nullptr : control.data();
       msg.msg_controllen = control.size();
     }
-    int sflags = flags | MSG_NOSIGNAL | (is_inert_ctl(fd) ? MSG_DONTWAIT : 0);
-    return host(sendmsg(fd, &msg, sflags));
+    int sflags = flags | MSG_NOSIGNAL | send_flags(fd);
+    return sent(fd, sendmsg(fd, &msg, sflags), flags);
   }
   uint32_t control_room = h.control ? h.control_len : 0;
   if (control_room) {
@@ -326,7 +355,10 @@ Sys open_socket(int domain, int type, int protocol) {
       return Sys::fail(d::err(EPROTOTYPE));
     if (protocol) return Sys::fail(d::EPROTONOSUPPORT_);
     int fd = socket(AF_UNIX, type, 0);
-    if (fd >= 0) set_inert_ctl(fd, false);
+    if (fd >= 0) {
+      set_inert_ctl(fd, false);
+      set_local_dgram(fd, type == SOCK_DGRAM);
+    }
     return host(fd);
   }
   // PF_SYSTEM: configd needs an event socket even when no events arrive.
@@ -578,7 +610,17 @@ Sys necp_action(const uint64_t* a) {
 }
 }  // namespace
 
-void net_fd_closed(int fd) { set_inert_ctl(fd, false); }
+// write(2) on a local datagram socket, Darwin's way (sent()); false for any other fd.
+bool net_local_dgram_write(int fd, const void* buf, size_t len, Sys* out) {
+  if (!is_local_dgram(fd)) return false;
+  *out = sent(fd, send(fd, buf, len, MSG_DONTWAIT | MSG_NOSIGNAL), 0);
+  return true;
+}
+
+void net_fd_closed(int fd) {
+  set_inert_ctl(fd, false);
+  set_local_dgram(fd, false);
+}
 
 // The static NDK resolver cannot query this phone's DNS. Use Android's resolver
 // socket for AF_INET / SOCK_STREAM results, with the app's default network.
@@ -713,9 +755,10 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
     case B_sendto: case B_sendto_nocancel: {
       Address addr;
       int e = a[4] ? addr.read(a[4], a[5]) : 0;
-      int sflags = MSG_NOSIGNAL | message_flags(a[3]) | (is_inert_ctl(fd) ? MSG_DONTWAIT : 0);
-      *out = e ? Sys::fail(e) : host(sendto(fd, gp<void>(a[1]), a[2], sflags,
-                                            a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0));
+      int sflags = MSG_NOSIGNAL | message_flags(a[3]) | send_flags(fd);
+      *out = e ? Sys::fail(e) : sent(fd, sendto(fd, gp<void>(a[1]), a[2], sflags,
+                                                a[4] ? addr.ptr() : nullptr, a[4] ? addr.len : 0),
+                                     message_flags(a[3]));
       return true;
     }
     case B_sendmsg: case B_sendmsg_nocancel: case B_recvmsg: case B_recvmsg_nocancel:
