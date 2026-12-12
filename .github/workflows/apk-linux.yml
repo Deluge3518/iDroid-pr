@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# iDroid test builds without macOS: the Android side (ikernel, fwprep, the GPU library and
+# gpu-host) built here on Linux, and the iOS side, which needs Xcode (the Metal bundle, the
+# speaker's driver and the two daemons), taken from an earlier build's APK, published as the
+# release asset mac-parts.tar.gz (its build/ layout). No Turnip: a Mali device does not load it.
+name: APK (Linux, prebuilt iOS parts)
+
+on:
+  push:
+    branches: [test-v0.5]
+  workflow_dispatch:
+    inputs:
+      parts:
+        description: release tag holding mac-parts.tar.gz
+        default: mac-parts-v0.5
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # the app's version (scripts/build-apk.sh)
+
+      - name: Upstream's version tags (a fork has none)
+        run: git fetch -q --tags https://github.com/tiann/iDroid.git
+
+      - name: Toolchains
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build > /dev/null
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;29.0.14206865" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+          echo "ANDROID_NDK=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: linux-cargo-${{ hashFiles('scripts/gpu-sources.sh', 'gpu/patches/*') }}
+          restore-keys: linux-cargo-
+
+      - name: iOS parts of an earlier build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${{ inputs.parts || 'mac-parts-v0.5' }}" -R "$GITHUB_REPOSITORY" -p mac-parts.tar.gz
+          tar xzf mac-parts.tar.gz
+          find build -type f
+
+      - name: GPU sources
+        run: |
+          scripts/gpu-sources.sh
+          cd work/src/reims-vgpu
+          rustup toolchain install   # the one its rust-toolchain.toml names
+          rustup target add aarch64-linux-android
+
+      - name: ikernel
+        run: scripts/build.sh
+      - name: GPU library and host
+        run: JOBS=$(nproc) scripts/build-gpu.sh lib host
+
+      - name: Signing key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+        run: |
+          test -n "$KEYSTORE" || { echo "::error::no ANDROID_KEYSTORE secret"; exit 1; }
+          echo "$KEYSTORE" | base64 --decode > build/debug.keystore
+
+      - name: APK
+        run: |
+          scripts/build-apk.sh | tee build/apk.log
+          # Every part but Turnip is in it.
+          if grep '^build-apk.sh: no' build/apk.log | grep -v -e 'build/gpu/driver' -e 'no git tag' -e 'build/camera'; then exit 1; fi
+          NAME=iDroid-linux-$(git rev-parse --short HEAD)
+          mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
+          (cd out && sha256sum "$NAME.apk" | tee "$NAME.apk.sha256")
+          echo "NAME=$NAME" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: out/
+          if-no-files-found: error
